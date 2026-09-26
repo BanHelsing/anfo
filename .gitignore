@@ -1,0 +1,13 @@
+*.DS_Store
+data/
+*.png
+*.npy
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.vscode/
+*.ply
+runs/
+*.DS_Store
+/results
