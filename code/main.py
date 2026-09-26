@@ -52,7 +52,7 @@ def parse_args():
     )
     parser.add_argument("--output-dir", type=Path, default=Path("runs"))
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--device", choices=("auto", "dml", "cpu"), default="auto")
+    parser.add_argument("--device", choices=("auto", "mps", "dml", "cpu"), default="auto")
     parser.add_argument("--epochs", type=positive_int, default=200)
     parser.add_argument("--batch-size", type=positive_int, default=64)
     parser.add_argument("--num-workers", type=int, default=4)

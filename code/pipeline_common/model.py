@@ -99,8 +99,23 @@ def load_state_dict_safely(path):
 
 
 def select_device(requested):
-    if requested not in {"auto", "dml", "cpu"}:
-        raise ValueError("Device must be one of: auto, dml, cpu")
+    if requested not in {"auto", "mps", "dml", "cpu"}:
+        raise ValueError("Device must be one of: auto, mps, dml, cpu")
+
+    if requested in {"auto", "mps"}:
+        mps_backend = getattr(torch.backends, "mps", None)
+        if mps_backend is not None and mps_backend.is_available():
+            return torch.device("mps"), "mps"
+        if requested == "mps":
+            if mps_backend is None or not mps_backend.is_built():
+                raise RuntimeError(
+                    "MPS was requested but this PyTorch installation was built "
+                    "without MPS support."
+                )
+            raise RuntimeError(
+                "MPS was requested but is unavailable on this macOS system."
+            )
+
     if requested in {"auto", "dml"}:
         try:
             import torch_directml
