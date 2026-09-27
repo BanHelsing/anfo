@@ -22,8 +22,10 @@ from pipeline_common import (
     manifest_fingerprint,
     metrics_by_label,
     predict,
+    records_for_leave_out_level,
     records_for_split,
     regression_metrics,
+    resolve_num_workers,
     seed_everything,
     select_device,
     sha256_file,
@@ -41,29 +43,39 @@ def positive_int(value):
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Train MobileNetV2 using a deterministic burst-held-out split."
+        description="Train MobileNetV2 with burst-held-out or leave-one-level-out data."
     )
     parser.add_argument("--data-dir", type=Path, default=Path("data/recorte"))
     parser.add_argument(
         "--split-manifest",
         type=Path,
         default=Path("splits/burst_seed42.csv"),
-        help="Existing manifest to validate, or destination for a new manifest.",
+        help="Manifest to validate or create; leave-one-level-out mode requires it to exist.",
     )
     parser.add_argument("--output-dir", type=Path, default=Path("runs"))
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("auto", "mps", "dml", "cpu"), default="auto")
     parser.add_argument("--epochs", type=positive_int, default=200)
     parser.add_argument("--batch-size", type=positive_int, default=64)
-    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        help="Data loader workers (default: 0 for leave-out MPS on macOS, otherwise 4).",
+    )
     parser.add_argument("--patience", type=positive_int, default=10)
+    parser.add_argument(
+        "--leave-out-level",
+        type=int,
+        choices=(0, 20, 40, 60, 80, 100),
+        help="Exclude one concentration from training and validation, then evaluate it.",
+    )
     parser.add_argument(
         "--no-pretrained",
         action="store_true",
         help="Skip ImageNet weights (mainly useful for offline smoke tests).",
     )
     args = parser.parse_args()
-    if args.num_workers < 0:
+    if args.num_workers is not None and args.num_workers < 0:
         parser.error("--num-workers cannot be negative")
     return args
 
@@ -164,6 +176,45 @@ def format_validation_report(records, metrics, per_label, device_name, best_epoc
     return "\n".join(lines) + "\n"
 
 
+def format_held_out_report(
+    records, metrics, per_label, device_name, level, checkpoint_hash
+):
+    group_counts = {
+        label: len({record.group_id for record in records if record.label == label})
+        for label in sorted(per_label)
+    }
+    lines = [
+        "MOBILENETV2 HELD-OUT REPORT",
+        "========================================",
+        f"Excluded level: {level}%",
+        "Method: leave-one-level-out evaluation after checkpoint selection",
+        f"Selected device: {device_name}",
+        f"Checkpoint SHA-256: {checkpoint_hash}",
+        f"Held-out images: {len(records)}",
+        f"Held-out bursts: {len({record.group_id for record in records})}",
+        "",
+        "OVERALL METRICS (0-100% SCALE)",
+        f"MAE:        {metrics['mae_percent']:.2f}%",
+        f"RMSE:       {metrics['rmse_percent']:.2f}%",
+        f"MBE:        {metrics['mbe_percent']:+.2f}%",
+        f"Within 5%:  {metrics['within_5_percent']:.2f}%",
+        f"Within 10%: {metrics['within_10_percent']:.2f}%",
+        "",
+        "BY TARGET",
+        "Target  Images  Bursts  MAE      RMSE     MBE      Min pred  Max pred",
+        "------  ------  ------  -------  -------  -------  --------  --------",
+    ]
+    for label, values in sorted(per_label.items()):
+        lines.append(
+            f"{label:>6}  {int(values['count']):>6}  {group_counts[label]:>6}  "
+            f"{values['mae_percent']:>6.2f}%  {values['rmse_percent']:>6.2f}%  "
+            f"{values['mbe_percent']:>+6.2f}%  "
+            f"{values['min_prediction_percent']:>7.2f}%  "
+            f"{values['max_prediction_percent']:>7.2f}%"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def main():
     args = parse_args()
     seed_everything(args.seed)
@@ -171,13 +222,27 @@ def main():
         args.data_dir,
         args.split_manifest,
         seed=args.seed,
-        create_if_missing=True,
+        create_if_missing=args.leave_out_level is None,
     )
-    train_records = records_for_split(records, "train")
-    val_records = records_for_split(records, "val")
+    if args.leave_out_level is None:
+        train_records = records_for_split(records, "train")
+        val_records = records_for_split(records, "val")
+        held_out_records = None
+    else:
+        train_records, val_records, held_out_records = records_for_leave_out_level(
+            records, args.leave_out_level
+        )
     summary = split_summary(records)
     device, device_name = select_device(args.device)
-    run_dir = create_run_directory(args.output_dir, "burst", args.seed)
+    num_workers = resolve_num_workers(
+        args.num_workers, args.leave_out_level, device_name
+    )
+    run_prefix = (
+        f"leaveout_{args.leave_out_level:03d}"
+        if args.leave_out_level is not None
+        else "burst"
+    )
+    run_dir = create_run_directory(args.output_dir, run_prefix, args.seed)
 
     manifest_copy = run_dir / "split_manifest.csv"
     shutil.copy2(args.split_manifest, manifest_copy)
@@ -193,7 +258,7 @@ def main():
         "manifest_created": manifest_created,
         "manifest_fingerprint": manifest_fingerprint(records),
         "model": "MobileNetV2 with sigmoid-bounded scalar output",
-        "num_workers": args.num_workers,
+        "num_workers": num_workers,
         "patience": args.patience,
         "pretrained": not args.no_pretrained,
         "seed": args.seed,
@@ -201,6 +266,22 @@ def main():
         "split_strategy": "capture-source bursts separated by gaps over 10 seconds",
         "split_summary": summary,
     }
+    if held_out_records is not None:
+        config["leave_out_level"] = args.leave_out_level
+        config["experiment_counts"] = {
+            "train": {
+                "images": len(train_records),
+                "groups": len({record.group_id for record in train_records}),
+            },
+            "val": {
+                "images": len(val_records),
+                "groups": len({record.group_id for record in val_records}),
+            },
+            "held_out": {
+                "images": len(held_out_records),
+                "groups": len({record.group_id for record in held_out_records}),
+            },
+        }
     config_path = run_dir / "config.json"
     write_json(config_path, config)
     write_json(run_dir / "run_status.json", {"status": "training"})
@@ -218,14 +299,21 @@ def main():
         )
     )
     print(f"Device: {device_name}")
+    if held_out_records is not None:
+        print(
+            f"Data loader workers: {num_workers} | "
+            f"Leave-out level {args.leave_out_level}: "
+            f"train={len(train_records)} images, val={len(val_records)} images, "
+            f"held-out={len(held_out_records)} images"
+        )
 
     train_dataset = ManifestDataset(args.data_dir, train_records, make_transforms(True))
     val_dataset = ManifestDataset(args.data_dir, val_records, make_transforms(False))
     train_loader = make_data_loader(
-        train_dataset, args.batch_size, True, args.seed, args.num_workers
+        train_dataset, args.batch_size, True, args.seed, num_workers
     )
     val_loader = make_data_loader(
-        val_dataset, args.batch_size, False, args.seed, args.num_workers
+        val_dataset, args.batch_size, False, args.seed, num_workers
     )
 
     model = create_model(
@@ -353,6 +441,90 @@ def main():
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         print(f"Warning: validation plot was not generated: {error}")
 
+    training_curve_path = run_dir / "training_curve.png"
+    if held_out_records is not None:
+        try:
+            from plot_loss import plot_convergence_curve
+
+            plot_convergence_curve(log_path, training_curve_path)
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            print(f"Warning: training curve was not generated: {error}")
+
+    held_out_artifacts = []
+    if held_out_records is not None:
+        held_out_dataset = ManifestDataset(
+            args.data_dir, held_out_records, make_transforms(False)
+        )
+        held_out_loader = make_data_loader(
+            held_out_dataset, args.batch_size, False, args.seed, num_workers
+        )
+        held_out_predictions, held_out_targets = predict(
+            best_model, held_out_loader, device
+        )
+        held_out_metrics = regression_metrics(held_out_predictions, held_out_targets)
+        held_out_per_label = metrics_by_label(held_out_predictions, held_out_targets)
+        checkpoint_hash = sha256_file(checkpoint_path)
+
+        held_out_predictions_path = run_dir / "held_out_predictions.csv"
+        write_predictions(
+            held_out_predictions_path,
+            held_out_records,
+            held_out_predictions,
+            held_out_targets,
+        )
+        held_out_metrics_path = run_dir / "held_out_metrics.json"
+        write_json(
+            held_out_metrics_path,
+            {
+                "checkpoint_sha256": checkpoint_hash,
+                "images": len(held_out_records),
+                "groups": len({record.group_id for record in held_out_records}),
+                "leave_out_level": args.leave_out_level,
+                "overall": held_out_metrics,
+                "per_label": held_out_per_label,
+            },
+        )
+        held_out_report_path = run_dir / "held_out_report.txt"
+        held_out_report_path.write_text(
+            format_held_out_report(
+                held_out_records,
+                held_out_metrics,
+                held_out_per_label,
+                device_name,
+                args.leave_out_level,
+                checkpoint_hash,
+            ),
+            encoding="utf-8",
+        )
+        held_out_plot_path = run_dir / "held_out_plot.png"
+        try:
+            from plot_eval import plot_evaluation_results
+
+            np.random.seed(args.seed)
+            plot_evaluation_results(
+                held_out_targets,
+                held_out_predictions,
+                str(held_out_plot_path),
+            )
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            print(f"Warning: held-out plot was not generated: {error}")
+        held_out_artifacts = [
+            held_out_predictions_path,
+            held_out_metrics_path,
+            held_out_report_path,
+        ]
+        if held_out_plot_path.is_file():
+            held_out_artifacts.append(held_out_plot_path)
+
+    run_status = {
+        "best_epoch": best_epoch,
+        "checkpoint_sha256": sha256_file(checkpoint_path),
+        "status": "complete",
+        "stopped_epoch": stopped_epoch,
+    }
+    if held_out_records is not None:
+        run_status["leave_out_level"] = args.leave_out_level
+    write_json(run_dir / "run_status.json", run_status)
     artifacts = [
         config_path,
         manifest_copy,
@@ -361,21 +533,17 @@ def main():
         predictions_path,
         metrics_path,
         report_path,
+        *held_out_artifacts,
     ]
+    if held_out_records is not None:
+        artifacts.append(run_dir / "run_status.json")
     if plot_path.is_file():
         artifacts.append(plot_path)
+    if training_curve_path.is_file():
+        artifacts.append(training_curve_path)
     write_json(
         run_dir / "artifact_hashes.json",
         {path.name: sha256_file(path) for path in artifacts},
-    )
-    write_json(
-        run_dir / "run_status.json",
-        {
-            "best_epoch": best_epoch,
-            "checkpoint_sha256": sha256_file(checkpoint_path),
-            "status": "complete",
-            "stopped_epoch": stopped_epoch,
-        },
     )
     print(f"Training complete. Best validation RMSE: {metrics['rmse_percent']:.2f}%")
     print(f"Artifacts: {run_dir}")

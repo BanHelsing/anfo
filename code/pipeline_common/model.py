@@ -1,4 +1,6 @@
 import random
+import sys
+import time
 from pathlib import Path, PurePosixPath
 
 import numpy as np
@@ -164,6 +166,14 @@ def make_data_loader(
     )
 
 
+def resolve_num_workers(requested, leave_out_level, device_name):
+    if requested is not None:
+        return requested
+    if leave_out_level is not None and sys.platform == "darwin" and device_name == "mps":
+        return 0
+    return 4
+
+
 def predict(model, loader, device):
     model.eval()
     predictions = []
@@ -176,3 +186,31 @@ def predict(model, loader, device):
     if not predictions:
         raise ValueError("Cannot evaluate an empty data loader.")
     return predictions, targets
+
+
+def benchmark_inference(model, images, device, iterations=20):
+    if iterations <= 0:
+        raise ValueError("Iterations must be greater than zero.")
+    images = images.to(device)
+    model.eval()
+
+    def synchronize():
+        if device.type == "mps":
+            torch.mps.synchronize()
+        elif device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+    with torch.no_grad():
+        for _ in range(3):
+            model(images)
+        synchronize()
+        started_at = time.perf_counter()
+        for _ in range(iterations):
+            model(images)
+        synchronize()
+
+    elapsed = time.perf_counter() - started_at
+    return {
+        "seconds_per_batch": elapsed / iterations,
+        "images_per_second": images.shape[0] * iterations / elapsed,
+    }
