@@ -406,6 +406,36 @@ def records_for_split(
     return selected
 
 
+def records_for_leave_out_level(records, level):
+    if level not in VALID_LABELS:
+        raise ValueError(f"Unsupported leave-out level: {level}")
+
+    train_records = [
+        record for record in records if record.split == "train" and record.label != level
+    ]
+    val_records = [
+        record for record in records if record.split == "val" and record.label != level
+    ]
+    held_out_records = [record for record in records if record.label == level]
+    selections = (train_records, val_records, held_out_records)
+    names = ("training", "validation", "held-out")
+
+    for name, selected in zip(names, selections):
+        if not selected:
+            raise ValueError(f"Leave-out {name} selection is empty for level {level}.")
+
+    path_sets = [{record.relative_path for record in selected} for selected in selections]
+    group_sets = [{record.group_id for record in selected} for selected in selections]
+    for index in range(len(selections)):
+        for other_index in range(index + 1, len(selections)):
+            if path_sets[index] & path_sets[other_index]:
+                raise ValueError("Leave-out selections contain overlapping image paths.")
+            if group_sets[index] & group_sets[other_index]:
+                raise ValueError("A capture burst crosses leave-out experiment sets.")
+
+    return selections
+
+
 def manifest_fingerprint(records):
     canonical = json.dumps(
         [record._asdict() for record in sorted(records, key=lambda item: item.relative_path)],

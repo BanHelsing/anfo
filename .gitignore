@@ -9,5 +9,5 @@ __pycache__/
 .vscode/
 *.ply
 runs/
-*.DS_Store
 /results
+*.pth
